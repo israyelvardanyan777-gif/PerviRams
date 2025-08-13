@@ -1,0 +1,152 @@
+# bot.py
+# -*- coding: utf-8 -*-
+"""
+Telegram bot with inline menus + DASH payments + EASY images.
+- /start → choose district (Kentron, Erebuni, Malatia, Komitas, Masiv, Entrem)
+- Choose package: 0.5G ($26) or 1.0G ($34)
+- Bot fetches DASH/USD rate (CoinGecko), calculates DASH amount
+- Shows DASH address + QR (dash:<address>?amount=<dash>)
+- "I've Paid" → verifies on-chain via SoChain and confirms
+- Auto-send image on successful payment (per package)
+- Auto-delete admin copy after sending
+"""
+
+import os
+import time
+import json
+from decimal import Decimal, ROUND_DOWN
+from io import BytesIO
+import requests
+import qrcode
+from dotenv import load_dotenv
+import telebot
+from telebot import types
+
+# -------------------- Config --------------------
+load_dotenv()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+DASH_ADDRESS_DEFAULT = os.getenv("DASH_ADDRESS", "")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")  # optional
+
+if not BOT_TOKEN or not DASH_ADDRESS_DEFAULT:
+    raise SystemExit("Please set BOT_TOKEN and DASH_ADDRESS in .env")
+
+PACKAGES = {"0.5G": 26.0, "1.0G": 34.0}
+DISTRICTS = ["Kentron", "Erebuni", "Malatia", "Komitas", "Masiv", "Entrem"]
+REQUIRED_CONFIRMATIONS = 1
+SLIPPAGE = 0.98
+RATE_FALLBACK = 30.0
+RATE_TTL = 60
+
+pending_orders = {}
+paid_orders = {}
+rate_cache = {"ts": 0, "usd_per_dash": RATE_FALLBACK}
+IMAGES_CONFIG_PATH = "images_config.json"
+os.makedirs("images", exist_ok=True)
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+
+# -------------------- Image helpers --------------------
+
+def load_images_config():
+    try:
+        with open(IMAGES_CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_images_config(d):
+    try:
+        with open(IMAGES_CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def find_local_image_for_label(label: str):
+    for ext in ("jpg", "png", "jpeg"):
+        fname = f"paid_05G.{ext}" if label == "0.5G" else f"paid_10G.{ext}"
+        path = os.path.join("images", fname)
+        if os.path.isfile(path):
+            return path
+    return None
+
+def get_default_photo_for_label(label: str):
+    cfg = load_images_config()
+    key = "img_05g" if label == "0.5G" else "img_10g"
+    if key in cfg:
+        return {"type": "file_id", "value": cfg[key], "cfg_key": key}
+    path = find_local_image_for_label(label)
+    if path:
+        return {"type": "path", "value": path, "cfg_key": key}
+    return None
+
+def send_and_consume_default_image(chat_id: int, label: str, caption: str = None):
+    media = get_default_photo_for_label(label)
+    if not media:
+        return False, None
+    try:
+        if media["type"] == "file_id":
+            bot.send_photo(chat_id, media["value"], caption=caption)
+            cfg = load_images_config()
+            if media.get("cfg_key") in cfg:
+                del cfg[media.get("cfg_key")]
+                save_images_config(cfg)
+        else:
+            with open(media["value"], "rb") as f:
+                bot.send_photo(chat_id, f, caption=caption)
+            try:
+                os.remove(media["value"])
+            except Exception:
+                pass
+        return True, media
+    except Exception:
+        return False, None
+
+# -------------------- Other helpers --------------------
+
+def get_dash_usd_rate():
+    now = time.time()
+    if now - rate_cache["ts"] < RATE_TTL:
+        return rate_cache["usd_per_dash"]
+    try:
+        r = requests.get("https://api.coingecko.com/api/v3/simple/price", params={"ids":"dash","vs_currencies":"usd"}, timeout=10)
+        r.raise_for_status()
+        usd = float(r.json().get("dash", {}).get("usd", RATE_FALLBACK))
+        if usd <= 0: usd = RATE_FALLBACK
+        rate_cache.update({"ts": now, "usd_per_dash": usd})
+        return usd
+    except Exception:
+        return rate_cache["usd_per_dash"]
+
+def usd_to_dash(usd_amount):
+    dash_amt = Decimal(usd_amount) / Decimal(get_dash_usd_rate())
+    return dash_amt.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+
+def make_dash_qr(address: str, amount_dash: Decimal) -> BytesIO:
+    qr = qrcode.make(f"dash:{address}?amount={amount_dash}")
+    buf = BytesIO(); qr.save(buf, format="PNG"); buf.seek(0)
+    return buf
+
+def sochain_received_total(address: str):
+    try:
+        r = requests.get(f"https://sochain.com/api/v2/get_tx_received/DASH/{address}", timeout=15)
+        r.raise_for_status()
+        total = Decimal("0")
+        best_conf = 0
+        for tx in r.json().get("data", {}).get("txs", []):
+            total += Decimal(str(tx.get("value", "0")))
+            best_conf = max(best_conf, int(tx.get("confirmations", 0)))
+        return total, best_conf
+    except Exception:
+        return Decimal("0"), 0
+
+def notify_admin(text: str):
+    if ADMIN_CHAT_ID:
+        try: bot.send_message(int(ADMIN_CHAT_ID), text)
+        except Exception: pass
+
+# -------------------- Run Bot --------------------
+
+if __name__ == "__main__":
+    print("Bot is running...")
+    bot.infinity_polling(skip_pending=True)
